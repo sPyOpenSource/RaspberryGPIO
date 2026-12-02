@@ -23,9 +23,9 @@ import org.junit.Test;
  *
  * @author xuyi
  */
-public class JUnitTest {
+public class Llamma3Test {
     @Test
-    public void test(){
+    public void testLlama3(){
         Llama3 ai = new Llama3();
         ai.process();
     }
