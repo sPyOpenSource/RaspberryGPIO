@@ -111,4 +111,5 @@ public final class AgentLoop {
                 + "\nYou must answer now in plain language with no TOOL line.";
         return llm.generate(forced).strip();
     }
+    
 }
