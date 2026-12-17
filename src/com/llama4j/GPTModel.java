@@ -12,6 +12,11 @@
  */
 package com.llama4j;
 
+import java.io.EOFException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 
@@ -32,7 +37,20 @@ public class GPTModel {
             if (c == '{') return parseObject();
             if (c == '[') return parseArray();
             if (c == '"') return parseString();
+            if (c == 't' || c == 'f' || c == 'n') return parseLiteral();
             return parseNumber();
+        }
+
+        Object parseLiteral() {
+            int start = i;
+            while (i < s.length() && Character.isLetter(s.charAt(i))) i++;
+            String lit = s.substring(start, i);
+            switch (lit) {
+                case "true": return Boolean.TRUE;
+                case "false": return Boolean.FALSE;
+                case "null": return null;
+                default: throw new RuntimeException("Invalid literal: " + lit);
+            }
         }
 
         void skipWs() {
@@ -138,14 +156,11 @@ public class GPTModel {
         Map<String, Object> raw = (Map<String, Object>) new Json(json).parse();
         Map<String, float[][]> w = new LinkedHashMap<>();
         for (Map.Entry<String, Object> e : raw.entrySet()) {
-            float[][] mat = to2D(e.getValue());
-            // MLX stores linear-layer weights as (out, in) and computes x @ W.T.
-            // Java matmul(x, W) expects (in, out), so transpose on load.
+            // Weights are stored in (out, in) layout (MLX/safetensors native).
+            // Keep them as-is; the forward pass multiplies x @ W.T via matmulOutIn.
             // wte.weight is an embedding table indexed directly by token id
             // (first dim = vocab), so it is left as-is.
-            if (!e.getKey().equals("wte.weight")) {
-                mat = Model.transpose(mat);
-            }
+            float[][] mat = to2D(e.getValue());
             w.put(e.getKey(), mat);
         }
         return w;
@@ -166,6 +181,118 @@ public class GPTModel {
     }
 
     // ------------------------------------------------------------------
+    // Safetensors loader (HuggingFace safetensors format)
+    // ------------------------------------------------------------------
+    static Map<String, float[][]> loadSafetensors(String path) throws Exception {
+        try (FileChannel ch = FileChannel.open(Paths.get(path))) {
+            // 8-byte little-endian JSON header length
+            ByteBuffer lenBuf = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
+            readFully(ch, lenBuf);
+            lenBuf.flip();
+            long headerLen = lenBuf.getLong();
+
+            // JSON header
+            ByteBuffer headerBuf = ByteBuffer.allocate((int) headerLen).order(ByteOrder.LITTLE_ENDIAN);
+            readFully(ch, headerBuf);
+            headerBuf.flip();
+            String headerJson = StandardCharsets.UTF_8.decode(headerBuf).toString();
+            Map<String, Object> header = (Map<String, Object>) new Json(headerJson).parse();
+
+            // Data section starts right after the 8-byte length prefix + JSON header.
+            // Note: MLX exports data_offsets relative to the data section start,
+            // not as absolute file offsets (non-standard but what this file uses).
+            long dataSectionStart = 8 + headerLen;
+
+            Map<String, float[][]> w = new LinkedHashMap<>();
+            for (Map.Entry<String, Object> e : header.entrySet()) {
+                String name = e.getKey();
+                if (name.equals("__metadata__")) continue;
+                @SuppressWarnings("unchecked")
+                Map<String, Object> info = (Map<String, Object>) e.getValue();
+                String dtype = (String) info.get("dtype");
+                @SuppressWarnings("unchecked")
+                List<Object> shape = (List<Object>) info.get("shape");
+                @SuppressWarnings("unchecked")
+                List<Object> offsets = (List<Object>) info.get("data_offsets");
+                long start = dataSectionStart + ((Number) offsets.get(0)).longValue();
+                long end = dataSectionStart + ((Number) offsets.get(1)).longValue();
+                long nBytes = end - start;
+
+                int rank = shape.size();
+                int rows = ((Number) shape.get(0)).intValue();
+                int cols = rank > 1 ? ((Number) shape.get(1)).intValue() : 1;
+
+                ByteBuffer data = ByteBuffer.allocate((int) nBytes).order(ByteOrder.LITTLE_ENDIAN);
+                ch.position(start);
+                readFully(ch, data);
+                data.flip();
+
+                int nElem = rows * cols;
+                float[] flat = new float[nElem];
+                switch (dtype) {
+                    case "F32":
+                        for (int i = 0; i < nElem; i++) flat[i] = data.getFloat();
+                        break;
+                    case "F64":
+                        for (int i = 0; i < nElem; i++) flat[i] = (float) data.getDouble();
+                        break;
+                    case "F16":
+                        for (int i = 0; i < nElem; i++) flat[i] = halfToFloat(data.getShort() & 0xFFFF);
+                        break;
+                    case "BF16":
+                        for (int i = 0; i < nElem; i++) flat[i] = bfloat16ToFloat(data.getShort() & 0xFFFF);
+                        break;
+                    default:
+                        throw new UnsupportedOperationException("Unsupported safetensors dtype: " + dtype);
+                }
+
+                float[][] mat;
+                if (rank == 1) {
+                    mat = new float[rows][1];
+                    for (int i = 0; i < rows; i++) mat[i][0] = flat[i];
+                } else {
+                    mat = new float[rows][cols];
+                    for (int i = 0; i < rows; i++)
+                        System.arraycopy(flat, i * cols, mat[i], 0, cols);
+                }
+
+                // Weights kept in (out, in) layout; forward pass uses matmulOutIn.
+                w.put(name, mat);
+            }
+            return w;
+        }
+    }
+
+    static void readFully(FileChannel ch, ByteBuffer buf) throws Exception {
+        while (buf.hasRemaining()) {
+            if (ch.read(buf) < 0) throw new EOFException("Unexpected end of safetensors file");
+        }
+    }
+
+    static float halfToFloat(int h) {
+        int s = (h >> 15) & 1;
+        int e = (h >> 10) & 0x1F;
+        int m = h & 0x3FF;
+        float val;
+        switch (e) {
+            case 0:
+                val = (m / 1024.0f) * (1.0f / 16384.0f); // 2^-14 * m/1024 (subnormal/zero)
+                break;
+            case 31:
+                val = (m == 0) ? Float.POSITIVE_INFINITY : Float.NaN;
+                break;
+            default:
+                val = (1.0f + m / 1024.0f) * (float) Math.pow(2.0, e - 15);
+                break;
+        }
+        return s == 1 ? -val : val;
+    }
+
+    static float bfloat16ToFloat(int b) {
+        return Float.intBitsToFloat(b << 16);
+    }
+
+    // ------------------------------------------------------------------
     // Basic tensor ops on 2D float[][] (row-major)
     // ------------------------------------------------------------------
     static float[][] matmul(float[][] A, float[][] B) {
@@ -175,6 +302,21 @@ public class GPTModel {
             for (int j = 0; j < n; j++) {
                 float sum = 0f;
                 for (int p = 0; p < k; p++) sum += A[i][p] * B[p][j];
+                C[i][j] = sum;
+            }
+        }
+        return C;
+    }
+
+    // x (m, k) @ W.T where W is (n, k) stored in (out, in) layout -> (m, n).
+    // Avoids materializing the transpose of W.
+    static float[][] matmulOutIn(float[][] x, float[][] W) {
+        int m = x.length, k = x[0].length, n = W.length;
+        float[][] C = new float[m][n];
+        for (int i = 0; i < m; i++) {
+            for (int j = 0; j < n; j++) {
+                float sum = 0f;
+                for (int p = 0; p < k; p++) sum += x[i][p] * W[j][p];
                 C[i][j] = sum;
             }
         }
@@ -272,8 +414,8 @@ public class GPTModel {
             float[][] cAttn = w.get("blocks." + layer + ".attn.c_attn.weight");
             float[][] cProj = w.get("blocks." + layer + ".attn.c_proj.weight");
 
-            // qkv: x (T,C) @ W (C,3C) -> (T,3C)
-            float[][] qkv = matmul(x, cAttn);
+            // qkv: x (T,C) @ W.T (3C,C) -> (T,3C)
+            float[][] qkv = matmulOutIn(x, cAttn);
 
             // Split into q,k,v each (T,C)
             float[][] q = new float[T][C];
@@ -323,8 +465,8 @@ public class GPTModel {
                 }
             }
 
-            // Output projection: (T, C) @ (C, C)
-            return matmul(attnOut, cProj);
+            // Output projection: (T, C) @ W.T (C, C) -> (T, C)
+            return matmulOutIn(attnOut, cProj);
         }
 
         // RoPE applied with correct position per token t
@@ -356,7 +498,7 @@ public class GPTModel {
             float[][] cFc = w.get("blocks." + layer + ".mlp.c_fc.weight");
             float[][] cProj = w.get("blocks." + layer + ".mlp.c_proj.weight");
 
-            float[][] h = matmul(x, cFc); // (T, 4C)
+            float[][] h = matmulOutIn(x, cFc); // (T, 4C)
             // squared ReLU: max(x,0)^2
             for (float[] h1 : h) {
                 for (int j = 0; j < h[0].length; j++) {
@@ -365,7 +507,7 @@ public class GPTModel {
                     h1[j] = val * val;
                 }
             }
-            return matmul(h, cProj); // (T, C)
+            return matmulOutIn(h, cProj); // (T, C)
         }
 
         // Transformer block: x + attn(norm(x)) + mlp(norm(x))
@@ -385,7 +527,7 @@ public class GPTModel {
             for (int l = 0; l < cfg.nLayer; l++) x = block(x, l);
             x = rmsNorm(x, 1e-5f);
             float[][] lmHead = w.get("lm_head.weight");
-            float[][] logits = matmul(x, lmHead); // (T, vocab)
+            float[][] logits = matmulOutIn(x, lmHead); // (T, vocab)
             // Logit cap: 15 * tanh(logits / 15)
             for (float[] logit : logits) {
                 for (int j = 0; j < logits[0].length; j++) {
@@ -435,8 +577,15 @@ public class GPTModel {
             if (cd.containsKey("n_embd")) cfg.nEmbd = ((Number) cd.get("n_embd")).intValue();
         }
 
-        Map<String, float[][]> w = loadWeights(Paths.get(modelDir, "model.json").toString());
+        //Map<String, float[][]> w = loadWeights(Paths.get(modelDir, "model.json").toString());
+        //Map<String, float[][]> w = loadSafetensors(Paths.get(modelDir, "model.safetensors").toString());
+        //Map<String, float[][]> w = loadSafetensors(Paths.get(modelDir, "model.safetensors").toString());
+        Map<String, float[][]> w = loadSafetensors(Paths.get(modelDir, "arith_mul_tool.safetensors").toString());
         Model model = new Model(cfg, w);
+
+        // Diagnostic: print first few values of key tensors so you can compare loaders
+        printWeightStats(w);
+        dumpRawSafetensors(Paths.get(modelDir, "model.safetensors").toString());
         Random rng = new Random(123);
 
         System.out.println("=== MLX Model Java Inference ===");
@@ -479,6 +628,62 @@ public class GPTModel {
         byte[] b = new byte[ints.length];
         for (int i = 0; i < ints.length; i++) b[i] = (byte) ints[i];
         return b;
+    }
+
+    // Diagnostic: print first 6 values of key tensors to compare loaders
+    static void printWeightStats(Map<String, float[][]> w) {
+        String[] keys = {"wte.weight", "lm_head.weight",
+                "blocks.0.attn.c_attn.weight", "blocks.0.mlp.c_fc.weight"};
+        for (String k : keys) {
+            float[][] m = w.get(k);
+            if (m == null) {
+                System.out.println("MISSING tensor: " + k);
+                continue;
+            }
+            System.out.print(k + " [" + m.length + "x" + m[0].length + "] row0[:6]= ");
+            for (int j = 0; j < Math.min(6, m[0].length); j++) {
+                System.out.printf("%.6f ", m[0][j]);
+            }
+            System.out.println();
+        }
+    }
+
+    // Diagnostic: re-read raw bytes at each tensor's data_offset and print first 4 floats
+    static void dumpRawSafetensors(String path) throws Exception {
+        try (FileChannel ch = FileChannel.open(Paths.get(path))) {
+            ByteBuffer lenBuf = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
+            readFully(ch, lenBuf);
+            lenBuf.flip();
+            long headerLen = lenBuf.getLong();
+            ByteBuffer headerBuf = ByteBuffer.allocate((int) headerLen).order(ByteOrder.LITTLE_ENDIAN);
+            readFully(ch, headerBuf);
+            headerBuf.flip();
+            String headerJson = StandardCharsets.UTF_8.decode(headerBuf).toString();
+            Map<String, Object> header = (Map<String, Object>) new Json(headerJson).parse();
+            // Data section starts right after the 8-byte length prefix + JSON header.
+            long dataSectionStart = 8 + headerLen;
+            for (Map.Entry<String, Object> e : header.entrySet()) {
+                String name = e.getKey();
+                if (name.equals("__metadata__")) continue;
+                @SuppressWarnings("unchecked")
+                Map<String, Object> info = (Map<String, Object>) e.getValue();
+                @SuppressWarnings("unchecked")
+                List<Object> offsets = (List<Object>) info.get("data_offsets");
+                long start = dataSectionStart + ((Number) offsets.get(0)).longValue();
+                long end = dataSectionStart + ((Number) offsets.get(1)).longValue();
+                long nBytes = end - start;
+                ch.position(start);
+                ByteBuffer data = ByteBuffer.allocate((int) Math.min(nBytes, 16)).order(ByteOrder.LITTLE_ENDIAN);
+                readFully(ch, data);
+                data.flip();
+                System.out.print(name + " offsets=[" + start + "," + end + "] nBytes=" + nBytes +
+                        " raw[:4]=");
+                for (int i = 0; i < 4 && data.hasRemaining(); i++) {
+                    System.out.printf("%.6f ", data.getFloat());
+                }
+                System.out.println();
+            }
+        }
     }
     // Fix the placeholder typo above: remove stray '4C' line.
 }
