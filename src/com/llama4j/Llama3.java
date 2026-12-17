@@ -41,7 +41,7 @@ public class Llama3 extends JVSMain {
     private VSString in;
     private final VSString out = new VSString();
     
-    static iSampler selectSampler(int vocabularySize, float temperature, float topp, long rngSeed) {
+    static iSampler selectSampler(int vocabularySize, float temperature, float topp, int topK, float repetitionPenalty, long rngSeed) {
         iSampler sampler;
         if (temperature == 0.0f) {
             // greedy argmax sampling: take the token with the highest probability
@@ -49,6 +49,8 @@ public class Llama3 extends JVSMain {
         } else {
             // we sample from this distribution to get the next token
             RandomGenerator rng = RandomGeneratorFactory.getDefault().create(rngSeed);
+            // track generated tokens so we can apply repetition penalty
+            List<Integer> generated = new ArrayList<>();
             iSampler innerSampler;
             if (topp <= 0 || topp >= 1) {
                 // simply sample from the predicted probability distribution
@@ -58,11 +60,36 @@ public class Llama3 extends JVSMain {
                 innerSampler = new ToppSampler(vocabularySize, topp, rng);
             }
             sampler = logits -> {
+                // repetition penalty on logits (before temperature / softmax)
+                if (repetitionPenalty != 1.0f && !generated.isEmpty()) {
+                    for (int t : generated) {
+                        if (t >= 0 && t < logits.size()) {
+                            float v = logits.getFloat(t);
+                            logits.setFloat(t, v > 0.0f ? v / repetitionPenalty : v * repetitionPenalty);
+                        }
+                    }
+                }
+                // top-k filtering on logits (before temperature / softmax)
+                if (topK > 0 && topK < logits.size()) {
+                    Integer[] idx = new Integer[logits.size()];
+                    for (int i = 0; i < idx.length; i++) {
+                        idx[i] = i;
+                    }
+                    Arrays.sort(idx, Comparator.comparingDouble((Integer i) -> logits.getFloat(i)).reversed());
+                    float threshold = logits.getFloat(idx[topK - 1]);
+                    for (int i = 0; i < logits.size(); i++) {
+                        if (logits.getFloat(i) < threshold) {
+                            logits.setFloat(i, Float.NEGATIVE_INFINITY);
+                        }
+                    }
+                }
                 // apply the temperature to the logits
                 logits.divideInPlace(0, logits.size(), temperature);
                 // apply softmax to the logits to get the probabilities for next token
                 logits.softmaxInPlace(0, logits.size());
-                return innerSampler.sampleToken(logits);
+                int token = innerSampler.sampleToken(logits);
+                generated.add(token);
+                return token;
             };
         }
         return sampler;
@@ -157,7 +184,7 @@ public class Llama3 extends JVSMain {
     }
 
     record Options(Path modelPath, String prompt, String systemPrompt, boolean interactive,
-                   float temperature, float topp, long seed, int maxTokens, boolean stream, boolean echo) {
+                   float temperature, float topp, int topK, float repetitionPenalty, long seed, int maxTokens, boolean stream, boolean echo) {
 
         static final int DEFAULT_MAX_TOKENS = 512;
 
@@ -166,6 +193,8 @@ public class Llama3 extends JVSMain {
             require(interactive || prompt != null, "Missing argument: --prompt is required in --instruct mode e.g. --prompt \"Why is the sky blue?\"");
             require(0 <= temperature, "Invalid argument: --temperature must be non-negative");
             require(0 <= topp && topp <= 1, "Invalid argument: --top-p must be within [0, 1]");
+            require(topK >= 0, "Invalid argument: --top-k must be non-negative");
+            require(repetitionPenalty > 0, "Invalid argument: --repetition-penalty must be positive");
         }
 
         static void require(boolean condition, String messageFormat, Object... args) {
@@ -186,8 +215,10 @@ public class Llama3 extends JVSMain {
             out.println("  --instruct                    run in instruct (once) mode, default mode");
             out.println("  --prompt, -p <string>         input prompt");
             out.println("  --system-prompt, -sp <string> (optional) system prompt");
-            out.println("  --temperature, -temp <float>  temperature in [0,inf], default 0.1");
+            out.println("  --temperature, -temp <float>  temperature in [0,inf], default 0.8");
             out.println("  --top-p <float>               p value in top-p (nucleus) sampling in [0,1] default 0.95");
+            out.println("  --top-k <int>                 k value in top-k sampling, 0 = off, default 50");
+            out.println("  --repetition-penalty <float>  penalty for repeated tokens, 1.0 = off, default 1.1");
             out.println("  --seed <long>                 random seed, default System.nanoTime()");
             out.println("  --max-tokens, -n <int>        number of steps to run for < 0 = limited by context length, default " + DEFAULT_MAX_TOKENS);
             out.println("  --stream <boolean>            print tokens during generation; may cause encoding artifacts for non ASCII text, default true");
@@ -204,8 +235,10 @@ public class Llama3 extends JVSMain {
         static Options parseOptions(String[] args) {
             String prompt = null;
             String systemPrompt = null;
-            float temperature = 0.1f;
+            float temperature = 0.8f;
             float topp = 0.95f;
+            int topK = 50;
+            float repetitionPenalty = 1.1f;
             Path modelPath = null;
             long seed = System.nanoTime();
             // Keep max context length small for low-memory devices.
@@ -240,6 +273,8 @@ public class Llama3 extends JVSMain {
                             case "--system-prompt", "-sp" -> systemPrompt = nextArg;
                             case "--temperature", "--temp" -> temperature = Float.parseFloat(nextArg);
                             case "--top-p" -> topp = Float.parseFloat(nextArg);
+                            case "--top-k" -> topK = Integer.parseInt(nextArg);
+                            case "--repetition-penalty" -> repetitionPenalty = Float.parseFloat(nextArg);
                             case "--model", "-m" -> modelPath = Paths.get(nextArg);
                             case "--seed", "-s" -> seed = Long.parseLong(nextArg);
                             case "--max-tokens", "-n" -> maxTokens = Integer.parseInt(nextArg);
@@ -250,7 +285,7 @@ public class Llama3 extends JVSMain {
                     }
                 }
             }
-            return new Options(modelPath, prompt, systemPrompt, interactive, temperature, topp, seed, maxTokens, stream, echo);
+            return new Options(modelPath, prompt, systemPrompt, interactive, temperature, topp, topK, repetitionPenalty, seed, maxTokens, stream, echo);
         }
     }
     
@@ -298,7 +333,7 @@ public class Llama3 extends JVSMain {
                     // No compatible preloaded model found, fallback to fully parse and load the specified file.
                     model = ModelLoader.loadModel(options.modelPath(), options.maxTokens(), true);
                 }
-                iSampler sampler = selectSampler(model.configuration().vocabularySize, options.temperature(), options.topp(), options.seed());
+                iSampler sampler = selectSampler(model.configuration().vocabularySize, options.temperature(), options.topp(), options.topK(), options.repetitionPenalty(), options.seed());
                 if (options.interactive()) {
                     runInteractive(model, sampler, options);
                 } else {

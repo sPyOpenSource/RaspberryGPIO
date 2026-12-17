@@ -622,6 +622,8 @@ public class Llama2 {
         int next;        // will store the next token in the sequence
         int token = prompt_tokens[0]; // kick off with the first token in the prompt
         int pos = 0;     // position in the sequence
+        int[] generated = new int[steps]; // track generated tokens for repetition penalty
+        int generatedCount = 0;
         while (pos < steps) {
             // forward the transformer to get logits for the next token
             float[] logits = forward(transformer, token, pos);
@@ -632,7 +634,7 @@ public class Llama2 {
                 next = prompt_tokens[pos + 1];
             } else {
                 // otherwise sample the next token from the logits
-                next = sample(sampler, logits);
+                next = sample(sampler, logits, generated, generatedCount);
             }
             pos++;
 
@@ -647,6 +649,11 @@ public class Llama2 {
 
             System.out.flush();
             token = next;
+
+            // track generated token for repetition penalty (after prompt is consumed)
+            if (pos >= num_prompt_tokens && generatedCount < generated.length) {
+                generated[generatedCount++] = next;
+            }
 
             // init the timer here because the first iteration can be slower
             if (start == 0) {
@@ -767,13 +774,37 @@ public class Llama2 {
         return indices[last_idx]; // in case of rounding errors
     }
 
-    static int sample(Sampler sampler, float[] logits) {
+    static int sample(Sampler sampler, float[] logits, int[] generated, int generatedCount) {
         // sample the token given the logits and some hyperparameters
         int next;
         if (sampler.temperature == 0.0f) {
             // greedy argmax sampling: take the token with the highest probability
             next = sample_argmax(logits, sampler.vocab_size);
         } else {
+            // repetition penalty on logits (before temperature / softmax)
+            if (sampler.repetitionPenalty != 1.0f && generatedCount > 0) {
+                for (int i = 0; i < generatedCount; i++) {
+                    int t = generated[i];
+                    if (t >= 0 && t < sampler.vocab_size) {
+                        float v = logits[t];
+                        logits[t] = v > 0.0f ? v / sampler.repetitionPenalty : v * sampler.repetitionPenalty;
+                    }
+                }
+            }
+            // top-k filtering on logits (before temperature / softmax)
+            if (sampler.topK > 0 && sampler.topK < sampler.vocab_size) {
+                Integer[] idx = new Integer[sampler.vocab_size];
+                for (int i = 0; i < idx.length; i++) {
+                    idx[i] = i;
+                }
+                Arrays.sort(idx, Comparator.comparingDouble((Integer i) -> logits[i]).reversed());
+                float threshold = logits[idx[sampler.topK - 1]];
+                for (int i = 0; i < sampler.vocab_size; i++) {
+                    if (logits[i] < threshold) {
+                        logits[i] = Float.NEGATIVE_INFINITY;
+                    }
+                }
+            }
             // apply the temperature to the logits
             for (int q = 0; q < sampler.vocab_size; q++) {
                 logits[q] /= sampler.temperature;
@@ -827,6 +858,8 @@ public class Llama2 {
         int token = 0;       // stores the current token to feed into the transformer
         int prev_token;
         int pos = 0;     // position in the sequence
+        int[] generated = new int[steps]; // track generated tokens for repetition penalty
+        int generatedCount = 0;
         while (pos < steps) {
 
             // when it is the user's turn to contribute tokens to the dialog...
@@ -880,7 +913,7 @@ public class Llama2 {
 
             // forward the transformer to get logits for the next token
             float[] logits = forward(transformer, token, pos);
-            next = sample(sampler, logits);
+            next = sample(sampler, logits, generated, generatedCount);
             pos++;
 
             if (user_idx >= num_prompt_tokens && next != 2) {
@@ -891,6 +924,10 @@ public class Llama2 {
             }
             if (next == 2) {
                 System.out.println();
+            }
+            // track generated token for repetition penalty (after prompt is consumed)
+            if (user_idx >= num_prompt_tokens && generatedCount < generated.length) {
+                generated[generatedCount++] = next;
             }
         }
         System.out.println();
@@ -919,8 +956,10 @@ public class Llama2 {
         // default parameters
         String checkpoint_path = "/Users/xuyi/Source/OS/UEFI/models/stories260k.bin"; // e.g. out/model.bin
         String tokenizer_path = "tokenizer.bin";
-        float temperature = 1.0f;    // 0.0 = greedy deterministic. 1.0 = original. don't set higher
-        float topp = 0.9f;           // top-p in nucleus sampling. 1.0 = off. 0.9 works well, but slower
+        float temperature = 0.8f;    // 0.0 = greedy deterministic. 1.0 = original. don't set higher
+        float topp = 0.95f;          // top-p in nucleus sampling. 1.0 = off. 0.95 works well
+        int topK = 50;               // top-k sampling, 0 = off
+        float repetitionPenalty = 1.1f; // penalty for repeated tokens, 1.0 = off
         long rng_seed = 0;           // seed rng with time by default
         int steps = 256;             // max number of steps to run for, 0: use seq_len
         String prompt = null;        // prompt string
@@ -942,6 +981,8 @@ public class Llama2 {
             switch (args[i].charAt(1)) {
                 case 't' -> temperature = Float.parseFloat(args[i + 1]);
                 case 'p' -> topp = Float.parseFloat(args[i + 1]);
+                case 'k' -> topK = Integer.parseInt(args[i + 1]);
+                case 'r' -> repetitionPenalty = Float.parseFloat(args[i + 1]);
                 case 's' -> rng_seed = Integer.parseInt(args[i + 1]);
                 case 'n' -> steps = Integer.parseInt(args[i + 1]);
                 case 'i' -> prompt = args[i + 1];
@@ -962,6 +1003,12 @@ public class Llama2 {
         if (topp < 0.0 || 1.0 < topp) {
             topp = 0.9f;
         }
+        if (topK < 0) {
+            topK = 0;
+        }
+        if (repetitionPenalty <= 0.0) {
+            repetitionPenalty = 1.0f;
+        }
         if (steps <= 0) {
             steps = 0;
         }
@@ -976,7 +1023,7 @@ public class Llama2 {
         Tokenizer2 tokenizer = new Tokenizer2(tokenizer_path, transformer.config.vocab_size);
 
         // build the iSampler
-        Sampler sampler = new Sampler(transformer.config.vocab_size, temperature, topp, rng_seed);
+        Sampler sampler = new Sampler(transformer.config.vocab_size, temperature, topp, topK, repetitionPenalty, rng_seed);
 
         // run!
         switch (mode) {

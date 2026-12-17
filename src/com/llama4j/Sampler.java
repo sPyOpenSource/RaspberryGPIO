@@ -25,12 +25,16 @@ public final class Sampler {
     final int[] probindex; // buffer used in top-p sampling
     final float temperature;
     final float topp;
+    final int topK;
+    final float repetitionPenalty;
     long rng_seed;
 
-    Sampler(int vocab_size, float temperature, float topp, long rng_seed) {
+    Sampler(int vocab_size, float temperature, float topp, int topK, float repetitionPenalty, long rng_seed) {
         this.vocab_size = vocab_size;
         this.temperature = temperature;
         this.topp = topp;
+        this.topK = topK;
+        this.repetitionPenalty = repetitionPenalty;
         this.rng_seed = rng_seed;
         // buffer only used with nucleus sampling; may not need but it's ~small
         this.probindex = new int[vocab_size];

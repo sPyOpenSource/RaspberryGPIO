@@ -143,9 +143,9 @@ public class GPTModel {
     static class GPTConfig {
         int blockSize = 512;
         int vocabSize = 256;
-        int nLayer = 4;
-        int nHead = 4;
-        int nEmbd = 256;
+        int nLayer = 6;
+        int nHead = 6;
+        int nEmbd = 384;
     }
 
     // ------------------------------------------------------------------
@@ -427,12 +427,7 @@ public class GPTModel {
                 System.arraycopy(qkv[t], 2 * C, v[t], 0, C);
             }
 
-            // Reshape to (T, H, D) -> treat as (H, T, D) for attention
-            // Apply RoPE to q and k (rotated by token position t)
-            q = ropeByPosition(q);
-            k = ropeByPosition(k);
-
-            // Attention per head: scores (H, T, T)
+            // Attention per head
             float scale = 1.0f / (float) Math.sqrt(D);
             float[][] attnOut = new float[T][C];
 
@@ -446,6 +441,12 @@ public class GPTModel {
                     System.arraycopy(k[t], h * D, kH[t], 0, D);
                     System.arraycopy(v[t], h * D, vH[t], 0, D);
                 }
+
+                // RoPE + rmsNorm per head (matches Python: norm(self.rope(q)) on (B,H,T,D))
+                qH = ropeByPosition(qH);
+                kH = ropeByPosition(kH);
+                qH = rmsNorm(qH, 1e-5f);
+                kH = rmsNorm(kH, 1e-5f);
 
                 // scores = qH @ kH^T * scale  (T, T)
                 float[][] kT = transpose(kH);
@@ -524,7 +525,13 @@ public class GPTModel {
         // Full forward: idx (T) -> logits (T, vocab)
         float[][] forward(int[] idx) {
             float[][] x = embed(idx);
-            for (int l = 0; l < cfg.nLayer; l++) x = block(x, l);
+            float[][] x0 = copy2D(x);
+            float[] x0Scale = getX0Scale();
+            for (int l = 0; l < cfg.nLayer; l++) {
+                // x = block(x + x0_scale[l] * x0)  (matches Python)
+                float[][] inp = addScaled(x, x0, x0Scale != null ? x0Scale[l] : 0.0f);
+                x = block(inp, l);
+            }
             x = rmsNorm(x, 1e-5f);
             float[][] lmHead = w.get("lm_head.weight");
             float[][] logits = matmulOutIn(x, lmHead); // (T, vocab)
@@ -537,15 +544,107 @@ public class GPTModel {
             return logits;
         }
 
-        // Sample next byte from logits (last position), temperature scaling
-        int sample(float[] logits, float temperature, Random rng) {
+        static float[][] copy2D(float[][] src) {
+            float[][] dst = new float[src.length][];
+            for (int i = 0; i < src.length; i++) {
+                dst[i] = Arrays.copyOf(src[i], src[i].length);
+            }
+            return dst;
+        }
+
+        static float[][] addScaled(float[][] a, float[][] b, float scale) {
+            int m = a.length, n = a[0].length;
+            float[][] c = new float[m][n];
+            for (int i = 0; i < m; i++) {
+                for (int j = 0; j < n; j++) {
+                    c[i][j] = a[i][j] + scale * b[i][j];
+                }
+            }
+            return c;
+        }
+
+        float[] getX0Scale() {
+            float[][] t = w.get("x0_scale");
+            if (t == null) return null;
+            // stored as (nLayer, 1) or (nLayer,)
+            float[] out = new float[t.length];
+            for (int i = 0; i < t.length; i++) {
+                out[i] = t[i][0];
+            }
+            return out;
+        }
+
+        // Sample next byte from logits (last position).
+        // Order matches Python test_script.py: temperature -> repetition penalty -> top-k -> top-p -> sample.
+        int sample(float[] logits, float temperature, int topK, float topP, float repetitionPenalty,
+                   int[] generated, int generatedCount, Random rng) {
             int V = logits.length;
-            float[] probs = new float[V];
+            // 1. temperature first (on raw logits)
+            for (int j = 0; j < V; j++) {
+                logits[j] /= temperature;
+            }
+            // 2. repetition penalty on logits (dedup by unique token values, like Python's set(generated))
+            if (repetitionPenalty != 1.0f && generatedCount > 0) {
+                boolean[] seen = new boolean[V];
+                for (int i = 0; i < generatedCount; i++) {
+                    int t = generated[i];
+                    if (t >= 0 && t < V && !seen[t]) {
+                        seen[t] = true;
+                        float v = logits[t];
+                        logits[t] = v > 0.0f ? v / repetitionPenalty : v * repetitionPenalty;
+                    }
+                }
+            }
+            // 3. top-k filtering on logits
+            if (topK > 0 && topK < V) {
+                Integer[] idx = new Integer[V];
+                for (int j = 0; j < V; j++) idx[j] = j;
+                java.util.Arrays.sort(idx, java.util.Comparator.comparingDouble((Integer j) -> logits[j]).reversed());
+                float threshold = logits[idx[topK - 1]];
+                for (int j = 0; j < V; j++) {
+                    if (logits[j] < threshold) {
+                        logits[j] = Float.NEGATIVE_INFINITY;
+                    }
+                }
+            }
+            // 4. top-p (nucleus) filtering on logits
+            if (topP > 0.0f && topP < 1.0f) {
+                // softmax over current logits to get probabilities
+                float max = Float.NEGATIVE_INFINITY;
+                for (int j = 0; j < V; j++) max = Math.max(max, logits[j]);
+                float[] probs = new float[V];
+                float sum = 0f;
+                for (int j = 0; j < V; j++) {
+                    probs[j] = (float) Math.exp(logits[j] - max);
+                    sum += probs[j];
+                }
+                for (int j = 0; j < V; j++) probs[j] /= sum;
+                // sort indices by prob descending
+                Integer[] order = new Integer[V];
+                for (int j = 0; j < V; j++) order[j] = j;
+                java.util.Arrays.sort(order, java.util.Comparator.comparingDouble((Integer j) -> probs[j]).reversed());
+                // find cumulative cutoff where mass exceeds topP
+                float cumulative = 0f;
+                int keep = V;
+                for (int i = 0; i < V; i++) {
+                    cumulative += probs[order[i]];
+                    if (cumulative > topP) {
+                        keep = i + 1; // keep up to and including this token
+                        break;
+                    }
+                }
+                // mask out the tail beyond the nucleus
+                for (int i = keep; i < V; i++) {
+                    logits[order[i]] = Float.NEGATIVE_INFINITY;
+                }
+            }
+            // 5. sample from the final filtered distribution
             float max = Float.NEGATIVE_INFINITY;
             for (int j = 0; j < V; j++) max = Math.max(max, logits[j]);
+            float[] probs = new float[V];
             float sum = 0f;
             for (int j = 0; j < V; j++) {
-                probs[j] = (float) Math.exp((logits[j] / temperature) - max);
+                probs[j] = (float) Math.exp(logits[j] - max);
                 sum += probs[j];
             }
             for (int j = 0; j < V; j++) probs[j] /= sum;
@@ -579,18 +678,31 @@ public class GPTModel {
 
         //Map<String, float[][]> w = loadWeights(Paths.get(modelDir, "model.json").toString());
         //Map<String, float[][]> w = loadSafetensors(Paths.get(modelDir, "model.safetensors").toString());
-        //Map<String, float[][]> w = loadSafetensors(Paths.get(modelDir, "model.safetensors").toString());
         Map<String, float[][]> w = loadSafetensors(Paths.get(modelDir, "arith_mul_tool.safetensors").toString());
         Model model = new Model(cfg, w);
 
         // Diagnostic: print first few values of key tensors so you can compare loaders
-        printWeightStats(w);
-        dumpRawSafetensors(Paths.get(modelDir, "model.safetensors").toString());
+        //printWeightStats(w);
+        //dumpRawSafetensors(Paths.get(modelDir, "model.safetensors").toString());
         Random rng = new Random(123);
+
+        // Generation hyperparameters
+        final float temperature = 0.8f;
+        final float topp = 0.95f;
+        final int topK = 50;
+        final float repetitionPenalty = 1.1f;
+        // arith_mul_tool.safetensors was trained/evaluated with greedy decoding in tool mode.
+        final boolean arithModel = new java.io.File(modelDir, "arith_mul_tool.safetensors").exists();
 
         System.out.println("=== MLX Model Java Inference ===");
         System.out.println("Config: n_layer=" + cfg.nLayer + " n_head=" + cfg.nHead +
                 " n_embd=" + cfg.nEmbd + " vocab=" + cfg.vocabSize + " block=" + cfg.blockSize);
+        if (arithModel) {
+            System.out.println("Mode: arithmetic tool-use (greedy). Enter problems like 347*26 or 111+111 (or 1x1).");
+        } else {
+            System.out.println("Sampling: temperature=" + temperature + " top_p=" + topp + " top_k=" + topK +
+                    " repetition_penalty=" + repetitionPenalty);
+        }
         System.out.println("Type a prompt (or 'quit' to exit):\n");
 
         Scanner sc = new Scanner(System.in);
@@ -601,24 +713,33 @@ public class GPTModel {
             if (prompt.isEmpty()) continue;
             if (prompt.equalsIgnoreCase("quit") || prompt.equalsIgnoreCase("exit")) break;
 
-            byte[] start = prompt.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            int[] generated = new int[start.length];
-            for (int i = 0; i < start.length; i++) generated[i] = start[i] & 0xFF;
-
-            int maxNew = 120;
-            for (int step = 0; step < maxNew; step++) {
-                int windowStart = Math.max(0, generated.length - cfg.blockSize);
-                int[] window = Arrays.copyOfRange(generated, windowStart, generated.length);
-                float[][] logits = model.forward(window);
-                float[] last = logits[logits.length - 1];
-                int next = model.sample(last, 1.0f, rng);
-                int[] tmp = new int[generated.length + 1];
-                System.arraycopy(generated, 0, tmp, 0, generated.length);
-                tmp[generated.length] = next;
-                generated = tmp;
+            String text;
+            if (arithModel) {
+                text = askTool(model, cfg, prompt);
+            } else {
+                byte[] start = prompt.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                int[] generated = new int[start.length];
+                for (int i = 0; i < start.length; i++) generated[i] = start[i] & 0xFF;
+                int maxNew = 200;
+                for (int step = 0; step < maxNew; step++) {
+                    int windowStart = Math.max(0, generated.length - cfg.blockSize);
+                    int[] window = Arrays.copyOfRange(generated, windowStart, generated.length);
+                    float[][] logits = model.forward(window);
+                    float[] last = logits[logits.length - 1];
+                    int next = model.sample(last, temperature, topK, topp, repetitionPenalty, generated, generated.length, rng);
+                    int[] tmp = new int[generated.length + 1];
+                    System.arraycopy(generated, 0, tmp, 0, generated.length);
+                    tmp[generated.length] = next;
+                    generated = tmp;
+                    // Early stop on paragraph break ("\n\n"), matching Python stop_at=b"\n\n"
+                    if (generated.length >= 2
+                            && generated[generated.length - 2] == '\n'
+                            && generated[generated.length - 1] == '\n') {
+                        break;
+                    }
+                }
+                text = new String(toBytes(generated), java.nio.charset.StandardCharsets.UTF_8);
             }
-
-            String text = new String(toBytes(generated), java.nio.charset.StandardCharsets.UTF_8);
             System.out.println("model> " + text + "\n");
         }
         System.out.println("Goodbye.");
@@ -628,6 +749,116 @@ public class GPTModel {
         byte[] b = new byte[ints.length];
         for (int i = 0; i < ints.length; i++) b[i] = (byte) ints[i];
         return b;
+    }
+
+    // ---------------- Arithmetic tool-use mode (matches cot_arith.py) ----------------
+
+    static String askTool(Model model, GPTConfig cfg, String question) {
+        String normalized = normalizeQuestion(question);
+        if (normalized == null) {
+            return "enter two whole numbers with * or +, like 347*26 (or 1x1)";
+        }
+        String op = normalized.contains("*") ? "*" : "+";
+        String[] parts = normalized.split(op.equals("*") ? "\\*" : "\\+");
+        String a = parts[0], b = parts[1];
+        String prompt = "Q: " + a + op + b + "=\n";
+        byte[] written = generateUntil(model, cfg, prompt.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                "</cmd>\n".getBytes(java.nio.charset.StandardCharsets.UTF_8), 60, true);
+        String text = new String(written, java.nio.charset.StandardCharsets.UTF_8);
+        byte[] context = concat(prompt.getBytes(java.nio.charset.StandardCharsets.UTF_8), written);
+        if (text.startsWith("<cmd>") && text.endsWith("</cmd>\n")) {
+            String command = text.substring("<cmd>".length(), text.length() - "</cmd>\n".length());
+            String result = runExprTool(command);
+            byte[] toolOut = ("<out>" + result + "</out>\n").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            context = concat(context, toolOut);
+            written = concat(written, toolOut);
+            byte[] answer = generateUntil(model, cfg, context,
+                    "A: ".getBytes(java.nio.charset.StandardCharsets.UTF_8), 600, true);
+            context = concat(context, answer);
+            written = concat(written, answer);
+            byte[] line = generateUntil(model, cfg, context,
+                    "\n".getBytes(java.nio.charset.StandardCharsets.UTF_8), 20, true);
+            written = concat(written, line);
+        }
+        return prompt + new String(written, java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    static String normalizeQuestion(String q) {
+        q = q.trim().replace(" ", "");
+        // accept "1x1" / "347×26" forms
+        q = q.replace('x', '*').replace('X', '*').replace('×', '*');
+        if (!q.matches("\\d+[+*]\\d+")) return null;
+        return q;
+    }
+
+    static byte[] generateUntil(Model model, GPTConfig cfg, byte[] context, byte[] stop, int limit, boolean greedy) {
+        byte[] written = new byte[0];
+        while (!endsWith(written, stop) && written.length < limit) {
+            int[] input = toInts(concat(context, written));
+            int windowStart = Math.max(0, input.length - cfg.blockSize);
+            int[] window = Arrays.copyOfRange(input, windowStart, input.length);
+            float[][] logits = model.forward(window);
+            float[] last = logits[logits.length - 1];
+            int next;
+            if (greedy) {
+                next = argmax(last);
+            } else {
+                // not used for tool mode, but keep available
+                next = argmax(last);
+            }
+            written = appendByte(written, (byte) next);
+        }
+        return written;
+    }
+
+    static int argmax(float[] v) {
+        int best = 0;
+        for (int i = 1; i < v.length; i++) if (v[i] > v[best]) best = i;
+        return best;
+    }
+
+    static int[] toInts(byte[] b) {
+        int[] out = new int[b.length];
+        for (int i = 0; i < b.length; i++) out[i] = b[i] & 0xFF;
+        return out;
+    }
+
+    static byte[] concat(byte[] a, byte[] b) {
+        byte[] out = new byte[a.length + b.length];
+        System.arraycopy(a, 0, out, 0, a.length);
+        System.arraycopy(b, 0, out, a.length, b.length);
+        return out;
+    }
+
+    static byte[] appendByte(byte[] a, byte b) {
+        byte[] out = Arrays.copyOf(a, a.length + 1);
+        out[a.length] = b;
+        return out;
+    }
+
+    static boolean endsWith(byte[] haystack, byte[] needle) {
+        if (needle.length == 0 || haystack.length < needle.length) return needle.length == 0;
+        int off = haystack.length - needle.length;
+        for (int i = 0; i < needle.length; i++) if (haystack[off + i] != needle[i]) return false;
+        return true;
+    }
+
+    // Runs only "expr A + B" or "expr A \* B" with whole numbers of up to 9 digits (no shell).
+    static String runExprTool(String command) {
+        if (command == null) return "error: cannot parse command";
+        String cmd = command.trim();
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("^expr\\s+(\\d{1,9})\\s*([+*])\\s*(\\d{1,9})$").matcher(cmd);
+        if (!m.matches()) {
+            // allow literal backslash-asterisk as emitted by model: "expr A \* B"
+            m = java.util.regex.Pattern.compile("^expr\\s+(\\d{1,9})\\s*(\\\\\\*|[+])\\s*(\\d{1,9})$").matcher(cmd);
+            if (!m.matches()) return "error: only 'expr A + B' or 'expr A \\* B' is allowed";
+        }
+        long a = Long.parseLong(m.group(1));
+        String op = m.group(2);
+        // group 3 in second pattern, group 3 in first too
+        long b = Long.parseLong(m.group(m.groupCount()));
+        long result = op.contains("*") ? (a * b) : (a + b);
+        return String.valueOf(result);
     }
 
     // Diagnostic: print first 6 values of key tensors to compare loaders
