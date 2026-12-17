@@ -10,12 +10,12 @@
  *
  * No external dependencies. Includes a minimal JSON parser.
  */
-package test;
+package com.llama4j;
 
 import java.nio.file.*;
 import java.util.*;
 
-public class RunModel {
+public class GPTModel {
 
     // ------------------------------------------------------------------
     // Minimal JSON parser (produces nested Map/List/Number/String)
