@@ -38,13 +38,24 @@ public class ChatFormat {
     public ChatFormat(Tokenizer tokenizer) {
         this.tokenizer = tokenizer;
         Map<String, Integer> specialTokens = this.tokenizer.getSpecialTokens();
-        this.beginOfText = specialTokens.get("<|begin_of_text|>");
-        this.startHeader = specialTokens.get("<|start_header_id|>");
-        this.endHeader = specialTokens.get("<|end_header_id|>");
-        this.endOfTurn = specialTokens.get("<|eot_id|>");
-        this.endOfText = specialTokens.get("<|end_of_text|>");
+        this.beginOfText = requireSpecialToken(specialTokens, "<|begin_of_text|>", "<s>");
+        this.startHeader = specialTokens.getOrDefault("<|start_header_id|>", -1);
+        this.endHeader = specialTokens.getOrDefault("<|end_header_id|>", -1);
+        this.endOfTurn = requireSpecialToken(specialTokens, "<|eot_id|>", "</s>", "<|end_of_text|>");
+        this.endOfText = requireSpecialToken(specialTokens, "<|end_of_text|>", "</s>", "<|eot_id|>");
         this.endOfMessage = specialTokens.getOrDefault("<|eom_id|>", -1); // only in 3.1
-        this.stopTokens = Set.of(endOfText, endOfTurn);
+        this.stopTokens = new java.util.HashSet<>(java.util.List.of(endOfText, endOfTurn));
+    }
+
+    private static int requireSpecialToken(Map<String, Integer> specialTokens, String... candidates) {
+        for (String candidate : candidates) {
+            Integer value = specialTokens.get(candidate);
+            if (value != null) {
+                return value;
+            }
+        }
+        throw new IllegalArgumentException("Missing required special token. Tried: " + String.join(", ", candidates)
+                + ". Available: " + specialTokens.keySet());
     }
 
     public Tokenizer getTokenizer() {
@@ -56,6 +67,9 @@ public class ChatFormat {
     }
 
     public List<Integer> encodeHeader(ChatFormat.Message message) {
+        if (startHeader < 0 || endHeader < 0) {
+            throw new UnsupportedOperationException("This model does not provide Llama 3 chat header tokens; ChatFormat is unsupported for this tokenizer/model.");
+        }
         List<Integer> tokens = new ArrayList<>();
         tokens.add(startHeader);
         tokens.addAll(this.tokenizer.encodeAsList(message.role().name()));

@@ -154,33 +154,64 @@ public class Llama3 extends JVSMain {
 
     static String runInstructOnce(Llama model, iSampler sampler, Options options) {
         Llama.State state = model.createNewState(BATCH_SIZE);
-        ChatFormat chatFormat = new ChatFormat(model.tokenizer());
 
         List<Integer> promptTokens = new ArrayList<>();
-        promptTokens.add(chatFormat.beginOfText);
-        if (options.systemPrompt() != null) {
-            promptTokens.addAll(chatFormat.encodeMessage(new ChatFormat.Message(ChatFormat.Role.SYSTEM, options.systemPrompt())));
+        Set<Integer> stopTokens;
+        try {
+            ChatFormat chatFormat = new ChatFormat(model.tokenizer());
+            promptTokens.add(chatFormat.beginOfText);
+            if (options.systemPrompt() != null) {
+                promptTokens.addAll(chatFormat.encodeMessage(new ChatFormat.Message(ChatFormat.Role.SYSTEM, options.systemPrompt())));
+            }
+            promptTokens.addAll(chatFormat.encodeMessage(new ChatFormat.Message(ChatFormat.Role.USER, options.prompt())));
+            promptTokens.addAll(chatFormat.encodeHeader(new ChatFormat.Message(ChatFormat.Role.ASSISTANT, "")));
+            stopTokens = chatFormat.getStopTokens();
+        } catch (RuntimeException e) {
+            // Fallback for non-Llama3-chat models (e.g. Llama 2 / tiny GGUF): plain completion.
+            Integer bos = model.tokenizer().getSpecialTokens().get("<s>");
+            if (bos == null) {
+                bos = model.tokenizer().getSpecialTokens().get("<|begin_of_text|>");
+            }
+            if (bos != null) {
+                promptTokens.add(bos);
+            }
+            promptTokens.addAll(model.tokenizer().encodeAsList(options.prompt()));
+            Integer eos = model.tokenizer().getSpecialTokens().get("</s>");
+            if (eos == null) {
+                eos = model.tokenizer().getSpecialTokens().get("<|end_of_text|>");
+            }
+            stopTokens = eos != null ? Set.of(eos) : Set.of();
         }
-        promptTokens.addAll(chatFormat.encodeMessage(new ChatFormat.Message(ChatFormat.Role.USER, options.prompt())));
-        promptTokens.addAll(chatFormat.encodeHeader(new ChatFormat.Message(ChatFormat.Role.ASSISTANT, "")));
 
-        Set<Integer> stopTokens = chatFormat.getStopTokens();
         List<Integer> responseTokens = Llama.generateTokens(model, state, 0, promptTokens, stopTokens, options.maxTokens(), sampler, options.echo(), token -> {
             if (options.stream()) {
                 if (!model.tokenizer().isSpecialToken(token)) {
                     System.out.print(model.tokenizer().decode(List.of(token)));
+                    System.out.flush();
                 }
             }
         });
         if (!responseTokens.isEmpty() && stopTokens.contains(responseTokens.getLast())) {
             responseTokens.removeLast();
         }
-        if (!options.stream()) {
-            String responseText = model.tokenizer().decode(responseTokens);
+        String responseText = model.tokenizer().decode(responseTokens);
+        if (options.stream()) {
+            System.out.println();
+        } else {
             System.out.println(responseText);
-            return responseText;
         }
-        return null;
+        //printTokens(model, responseTokens);
+        return responseText;
+    }
+
+    /** Prints each generated token as: index: id 'text'. */
+    static void printTokens(Llama model, List<Integer> tokens) {
+        System.out.println("tokens (" + tokens.size() + "):");
+        for (int i = 0; i < tokens.size(); i++) {
+            int id = tokens.get(i);
+            String text = Tokenizer.replaceControlCharacters(model.tokenizer().decode(List.of(id)));
+            System.out.printf("%4d: %6d '%s'%n", i, id, text);
+        }
     }
 
     record Options(Path modelPath, String prompt, String systemPrompt, boolean interactive,
@@ -322,11 +353,10 @@ public class Llama3 extends JVSMain {
         try {
             //if(in != null){
                 Options options = Options.parseOptions(new String[]{
-                    "--model", "/Users/xuyi/.ollama/models/blobs/sha256-74701a8c35f6c8d9a4b91f3f3497643001d63e0c7a84e085bed452548fa88d45",
-                    //"--model", "/Users/xuyi/.ollama/models/blobs/sha256-1fe90b72e105d7bc71650aa59883edece3e84751af489075217a7ae717b1fe8d",
-                    //"--model", "/Users/xuyi/.ollama/models/blobs/sha256-5720d1f671b4996481274fffe01868c3c36e87c135cc8538471cc7bd6087b106",
+                    //"--model", "/Users/xuyi/.ollama/models/blobs/sha256-74701a8c35f6c8d9a4b91f3f3497643001d63e0c7a84e085bed452548fa88d45",
+                    "--model", "/Users/xuyi/.ollama/models/blobs/sha256-0f62bedb9edb76e05ee6c601a860178c5363cae89c69e9e1c9bccdc1b7b55834",
                     "--prompt", "tell me a joke",//in.getValue(),
-                    "--stream", "false"
+                    "--stream", "true",
                 });
                 Llama model = AOT.tryUsePreLoaded(options.modelPath(), options.maxTokens());
                 if (model == null) {
@@ -337,7 +367,7 @@ public class Llama3 extends JVSMain {
                 if (options.interactive()) {
                     runInteractive(model, sampler, options);
                 } else {
-                    System.out.println(runInstructOnce(model, sampler, options));
+                    runInstructOnce(model, sampler, options); // prints the response itself
                     //out.setValue(runInstructOnce(model, sampler, options));
                     out.setChanged(true);
                     //element.notifyPin(0);

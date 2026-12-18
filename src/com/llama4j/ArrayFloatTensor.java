@@ -18,6 +18,7 @@ package com.llama4j;
 
 import java.util.Arrays;
 import jdk.incubator.vector.FloatVector;
+import jdk.incubator.vector.VectorOperators;
 import jdk.incubator.vector.VectorSpecies;
 
 public final class ArrayFloatTensor extends FloatTensor {
@@ -56,6 +57,48 @@ public final class ArrayFloatTensor extends FloatTensor {
     @Override
     public FloatTensor fillInPlace(int thisOffset, int size, float value) {
         Arrays.fill(values, thisOffset, thisOffset + size, value);
+        return this;
+    }
+
+    @Override
+    float dot(int thisOffset, FloatTensor that, int thatOffset, int size) {
+        if (!USE_VECTOR_API || !(that instanceof ArrayFloatTensor other)) {
+            return super.dot(thisOffset, that, thatOffset, size);
+        }
+        float[] a = values;
+        float[] b = other.values;
+        int len = F_SPECIES.length();
+        int i = 0;
+        FloatVector acc0 = FloatVector.zero(F_SPECIES);
+        FloatVector acc1 = FloatVector.zero(F_SPECIES);
+        for (int upper = size - 2 * len; i <= upper; i += 2 * len) {
+            acc0 = FloatVector.fromArray(F_SPECIES, a, thisOffset + i).fma(FloatVector.fromArray(F_SPECIES, b, thatOffset + i), acc0);
+            acc1 = FloatVector.fromArray(F_SPECIES, a, thisOffset + i + len).fma(FloatVector.fromArray(F_SPECIES, b, thatOffset + i + len), acc1);
+        }
+        float result = acc0.add(acc1).reduceLanes(VectorOperators.ADD);
+        for (; i < size; i++) {
+            result += a[thisOffset + i] * b[thatOffset + i];
+        }
+        return result;
+    }
+
+    @Override
+    FloatTensor saxpyInPlace(int thisOffset, FloatTensor that, int thatOffset, int size, float a) {
+        if (!USE_VECTOR_API || !(that instanceof ArrayFloatTensor other)) {
+            return super.saxpyInPlace(thisOffset, that, thatOffset, size, a);
+        }
+        float[] y = values;
+        float[] x = other.values;
+        var va = FloatVector.broadcast(F_SPECIES, a);
+        int i = 0;
+        for (int upper = F_SPECIES.loopBound(size); i < upper; i += F_SPECIES.length()) {
+            FloatVector.fromArray(F_SPECIES, x, thatOffset + i)
+                    .fma(va, FloatVector.fromArray(F_SPECIES, y, thisOffset + i))
+                    .intoArray(y, thisOffset + i);
+        }
+        for (; i < size; i++) {
+            y[thisOffset + i] += a * x[thatOffset + i];
+        }
         return this;
     }
 

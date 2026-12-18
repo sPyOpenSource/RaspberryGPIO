@@ -20,6 +20,7 @@ import java.nio.FloatBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.IntConsumer;
 import java.util.stream.IntStream;
@@ -28,7 +29,15 @@ import java.util.stream.Stream;
 public record Llama(Configuration configuration, Tokenizer tokenizer, Weights weights) {
     public State createNewState(int batchsize) {
         State state = new State(configuration(), batchsize);
-        state.latestToken = tokenizer.getSpecialTokens().get("<|begin_of_text|>");
+        Map<String, Integer> specialTokens = tokenizer.getSpecialTokens();
+        Integer bos = specialTokens.get("<|begin_of_text|>");
+        if (bos == null) {
+            bos = specialTokens.get("<s>");
+        }
+        if (bos == null) {
+            bos = specialTokens.get("<|bos|>");
+        }
+        state.latestToken = bos != null ? bos : 0;
         return state;
     }
 
