@@ -677,8 +677,8 @@ public class GPTModel {
         }
 
         //Map<String, float[][]> w = loadWeights(Paths.get(modelDir, "model.json").toString());
-        //Map<String, float[][]> w = loadSafetensors(Paths.get(modelDir, "model.safetensors").toString());
-        Map<String, float[][]> w = loadSafetensors(Paths.get(modelDir, "arith_mul_tool.safetensors").toString());
+        Map<String, float[][]> w = loadSafetensors(Paths.get(modelDir, "model.safetensors").toString());
+        //Map<String, float[][]> w = loadSafetensors(Paths.get(modelDir, "arith_mul_tool.safetensors").toString());
         Model model = new Model(cfg, w);
 
         // Diagnostic: print first few values of key tensors so you can compare loaders
